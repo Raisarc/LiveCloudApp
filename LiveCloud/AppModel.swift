@@ -43,10 +43,12 @@ final class AppModel: ObservableObject {
 
     init() {
         if let host = KeychainStore.load("host"),
-           let username = KeychainStore.load("username"),
-           let password = KeychainStore.load("password") {
-            client = PCloudClient(host: host, username: username, password: password)
+           let token = KeychainStore.load("token") {
+            client = PCloudClient(host: host, token: token)
         }
+        // Older versions stored the password itself; remove it.
+        KeychainStore.delete("username")
+        KeychainStore.delete("password")
     }
 
     // MARK: Account
@@ -58,8 +60,7 @@ final class AppModel: ObservableObject {
         do {
             let c = try await PCloudClient.login(email: email, password: password, preferredHost: preferredHost)
             KeychainStore.save(c.host, for: "host")
-            KeychainStore.save(c.username, for: "username")
-            KeychainStore.save(c.password, for: "password")
+            KeychainStore.save(c.token, for: "token")
             try await c.ensureFolder(Self.folder)
             client = c
             status = ""
@@ -69,7 +70,9 @@ final class AppModel: ObservableObject {
     }
 
     func logout() {
+        if let old = client { Task { await old.logout() } }
         KeychainStore.delete("host")
+        KeychainStore.delete("token")
         KeychainStore.delete("username")
         KeychainStore.delete("password")
         KeychainStore.delete("auth") // left over from older versions

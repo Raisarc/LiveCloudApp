@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 struct PCloudError: LocalizedError {
@@ -25,17 +24,16 @@ struct PCloudFile {
 
 /// Minimal client for the pCloud HTTP JSON API (https://docs.pcloud.com).
 ///
-/// pCloud does not hand this app a login token, so every request is signed with
-/// a fresh digest login instead: username + one-time digest + sha1 hash.
-/// The password itself is never sent over the network.
+/// Login: the email and password are sent once, over HTTPS in a POST body (never in the URL),
+/// and pCloud returns an auth token. Only the token is kept and sent with later requests.
+/// (pCloud no longer accepts this app's old digest login: it answered "error 1000: Log in required".)
 struct PCloudClient {
     /// EU accounts live on eapi.pcloud.com, US accounts on api.pcloud.com.
     static let euHost = "eapi.pcloud.com"
     static let usHost = "api.pcloud.com"
 
     let host: String
-    let username: String
-    let password: String
+    let token: String
 
     // MARK: Login
 
@@ -46,11 +44,19 @@ struct PCloudClient {
         var failures: [String] = []
         for host in hosts {
             let region = host == euHost ? "Europe" : "US"
-            let client = PCloudClient(host: host, username: username, password: password)
             do {
-                _ = try await client.get("userinfo", [:])
+                let json = try await post(host: host, method: "userinfo", params: [
+                    "username": username,
+                    "password": password,
+                    "getauth": "1",
+                    "authexpire": "31536000",          // ask for a 1-year token
+                    "authinactiveexpire": "31536000",
+                ])
+                guard let token = json["auth"] as? String, !token.isEmpty else {
+                    throw PCloudError(message: "pCloud did not return a login token")
+                }
                 appLog("Logged in via \(host)")
-                return client
+                return PCloudClient(host: host, token: token)
             } catch {
                 appLog("Login via \(host) failed: \(error.localizedDescription)")
                 failures.append("\(region): \(error.localizedDescription)")
@@ -143,7 +149,7 @@ struct PCloudClient {
 
     /// Uploads a file unchanged (byte for byte), which keeps the Live Photo pairing metadata intact.
     func upload(fileURL: URL, toFolder folder: String) async throws {
-        var params = try await signedParams()
+        var params = ["auth": token]
         params["path"] = folder
         params["nopartial"] = "1"
 
@@ -206,23 +212,31 @@ struct PCloudClient {
 
     // MARK: Plumbing
 
-    /// username + a fresh one-time digest + passworddigest = sha1(password + sha1(username) + digest)
-    private func signedParams() async throws -> [String: String] {
-        let json = try await Self.call(host: host, method: "getdigest", params: [:])
-        guard let digest = json["digest"] as? String else {
-            throw PCloudError(message: "No digest returned")
-        }
-        return [
-            "username": username,
-            "digest": digest,
-            "passworddigest": Self.sha1Hex(password + Self.sha1Hex(username) + digest),
-        ]
+    private func get(_ method: String, _ params: [String: String]) async throws -> [String: Any] {
+        var all = params
+        all["auth"] = token
+        return try await Self.call(host: host, method: method, params: all)
     }
 
-    private func get(_ method: String, _ params: [String: String]) async throws -> [String: Any] {
-        var all = try await signedParams()
-        all.merge(params) { _, new in new }
-        return try await Self.call(host: host, method: method, params: all)
+    /// Best-effort: tells pCloud to invalidate the token.
+    func logout() async {
+        _ = try? await get("logout", [:])
+    }
+
+    /// POST with a form-encoded body, so the password never appears in a URL.
+    private static func post(host: String, method: String, params: [String: String]) async throws -> [String: Any] {
+        guard let url = URL(string: "https://\(host)/\(method)") else { throw PCloudError(message: "Bad URL") }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let body = params.map { key, value in
+            "\(key)=\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+        }.joined(separator: "&")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return try parse(data)
     }
 
     private static func call(host: String, method: String, params: [String: String]) async throws -> [String: Any] {
@@ -243,12 +257,17 @@ struct PCloudClient {
         let result = json["result"] as? Int ?? -1
         guard result == 0 else {
             let text = json["error"] as? String ?? "unknown error"
-            throw PCloudError(message: "pCloud error \(result): \(text)")
+            switch result {
+            case 2000:
+                throw PCloudError(message: "pCloud didn't accept the email or password (error 2000).")
+            case 2297:
+                throw PCloudError(message: "This pCloud account uses two-factor authentication, which LiveCloud doesn't support (error 2297).")
+            case 1000, 2094:
+                throw PCloudError(message: "Your pCloud login has expired. Log out and log in again (error \(result)).")
+            default:
+                throw PCloudError(message: "pCloud error \(result): \(text)")
+            }
         }
         return json
-    }
-
-    private static func sha1Hex(_ text: String) -> String {
-        Insecure.SHA1.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }

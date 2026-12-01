@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// Stores the pCloud login (host, username, password) in the encrypted iOS Keychain.
+/// Stores the pCloud login (host and auth token) in the encrypted iOS Keychain.
 enum KeychainStore {
     private static let service = "livecloud.pcloud"
 
