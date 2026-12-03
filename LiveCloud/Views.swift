@@ -29,39 +29,37 @@ struct ContentView: View {
 
 struct LoginView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var email = ""
-    @State private var password = ""
-    @State private var host = PCloudClient.euHost
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("pCloud account") {
-                    TextField("Email", text: $email)
-                        .textContentType(.username)
-                        .keyboardType(.emailAddress)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
-                        .textContentType(.password)
-                    Picker("Data region", selection: $host) {
-                        Text("Europe").tag(PCloudClient.euHost)
-                        Text("United States").tag(PCloudClient.usHost)
-                    }
-                }
                 Section {
+                    Text("You'll sign in on pCloud's own page. pCloud may text you a code there.")
+                        .foregroundStyle(.secondary)
                     Button {
-                        Task { await model.login(email: email, password: password, preferredHost: host) }
+                        model.startLogin()
                     } label: {
-                        if model.busy { ProgressView() } else { Text("Log in") }
+                        if model.busy { ProgressView() } else { Text("Sign in with pCloud") }
                     }
-                    .disabled(email.isEmpty || password.isEmpty || model.busy)
+                    .disabled(model.busy)
                 }
                 if !model.status.isEmpty {
                     Section { Text(model.status).foregroundStyle(.secondary) }
                 }
             }
             .navigationTitle("LiveCloud")
+            .sheet(isPresented: Binding(
+                get: { model.signInState != nil },
+                set: { if !$0 { model.cancelLogin() } }
+            )) {
+                if let state = model.signInState {
+                    PCloudSignInSheet(
+                        state: state,
+                        onRedirect: { url in Task { await model.finishLogin(redirect: url) } },
+                        onCancel: { model.cancelLogin() }
+                    )
+                }
+            }
         }
     }
 }

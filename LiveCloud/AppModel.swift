@@ -53,12 +53,27 @@ final class AppModel: ObservableObject {
 
     // MARK: Account
 
-    func login(email: String, password: String, preferredHost: String) async {
+    /// Set while pCloud's sign-in page is showing; the value is the OAuth `state` to check.
+    @Published var signInState: String?
+
+    func startLogin() {
+        status = ""
+        signInState = UUID().uuidString
+    }
+
+    func cancelLogin() {
+        signInState = nil
+    }
+
+    func finishLogin(redirect: URL) async {
+        guard let expected = signInState else { return }
+        signInState = nil
         busy = true
         defer { busy = false }
-        status = "Logging in…"
         do {
-            let c = try await PCloudClient.login(email: email, password: password, preferredHost: preferredHost)
+            let result = try PCloudSignIn.parse(redirect, expectedState: expected)
+            let c = PCloudClient(host: result.host, token: result.token)
+            appLog("Signed in via \(result.host)")
             KeychainStore.save(c.host, for: "host")
             KeychainStore.save(c.token, for: "token")
             try await c.ensureFolder(Self.folder)
@@ -70,7 +85,6 @@ final class AppModel: ObservableObject {
     }
 
     func logout() {
-        if let old = client { Task { await old.logout() } }
         KeychainStore.delete("host")
         KeychainStore.delete("token")
         KeychainStore.delete("username")
