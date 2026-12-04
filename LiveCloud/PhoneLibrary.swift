@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Photos
+import UIKit
 
 enum PhoneFilter: String, CaseIterable, Identifiable {
     case photos = "Photos (not Live)"
@@ -56,6 +57,25 @@ enum BackupState {
     case missing
 }
 
+/// Which items to show, by how much of them is in pCloud.
+enum CloudFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case inCloud = "In pCloud"
+    case partial = "Still only"
+    case missing = "Not in pCloud"
+
+    var id: String { rawValue }
+
+    func matches(_ state: BackupState?) -> Bool {
+        switch self {
+        case .all: return true
+        case .inCloud: return state == .inCloud
+        case .partial: return state == .partial
+        case .missing: return state == .missing || state == nil
+        }
+    }
+}
+
 /// The iPhone's photo library, compared against pCloud.
 ///
 /// Safety rule: an item is only deleted from the iPhone after its original
@@ -67,12 +87,26 @@ final class PhoneLibrary: ObservableObject {
         didSet { reload() }
     }
     @Published private(set) var assets: [PHAsset] = []
-    /// Show only items whose files are already in pCloud.
-    @Published var onlyInCloud = false
+    @Published var cloudFilter: CloudFilter = .all
 
     var visibleAssets: [PHAsset] {
-        onlyInCloud ? assets.filter { states[$0.localIdentifier] == .inCloud } : assets
+        cloudFilter == .all ? assets : assets.filter { cloudFilter.matches(states[$0.localIdentifier]) }
     }
+
+    func count(_ filter: CloudFilter) -> Int {
+        filter == .all ? assets.count : assets.filter { filter.matches(states[$0.localIdentifier]) }.count
+    }
+
+    /// Items of the current type that are not completely in pCloud yet (still-only Live Photos included).
+    var notBackedUp: [PHAsset] {
+        assets.filter { states[$0.localIdentifier] != .inCloud }
+    }
+
+    /// True once the current list has been compared with pCloud.
+    var compared: Bool { cloudIndexLoaded && !states.isEmpty }
+
+    @Published private(set) var uploading = false
+    private var uploadTask: Task<Void, Never>?
     @Published private(set) var states: [String: BackupState] = [:]
     @Published var selected: Set<String> = []
     @Published private(set) var busy = false
@@ -158,6 +192,116 @@ final class PhoneLibrary: ObservableObject {
 
     func selectAllInCloud() {
         selected = Set(assets.filter { states[$0.localIdentifier] == .inCloud }.map(\.localIdentifier))
+    }
+
+    func selectAllNotBackedUp() {
+        selected = Set(notBackedUp.map(\.localIdentifier))
+    }
+
+    // MARK: Upload
+
+    /// Uploads the original files of each item to the LiveCloud folder, one item after another,
+    /// with no limit on how many. Runs until done or `stopUpload()`.
+    func startUpload(_ targets: [PHAsset], client: PCloudClient) {
+        guard uploadTask == nil, !targets.isEmpty else { return }
+        uploadTask = Task {
+            await upload(targets, client: client)
+            uploadTask = nil
+        }
+    }
+
+    func stopUpload() {
+        uploadTask?.cancel()
+        status = "Stopping after the current item…"
+    }
+
+    private func upload(_ targets: [PHAsset], client: PCloudClient) async {
+        uploading = true
+        // iOS stops the upload if the phone locks, so keep the screen on while it runs.
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            uploading = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        try? await client.ensureFolder(AppModel.folder)
+
+        var done = 0
+        var failed = 0
+        var removedStills = 0
+        for (i, asset) in targets.enumerated() {
+            if Task.isCancelled { break }
+            status = "Uploading \(i + 1) of \(targets.count)…" + (failed > 0 ? " (\(failed) failed)" : "")
+            var dir: URL?
+            do {
+                let wasStillOnly = states[asset.localIdentifier] == .partial
+                // Same-size files already in pCloud: possibly the old still-only copy.
+                let oldStillCandidates = wasStillOnly
+                    ? (Self.originalResources(for: asset).first.flatMap(Self.fileSize).flatMap { cloudBySize[$0] } ?? [])
+                    : []
+
+                let files = try await LivePhotoFiles.exportOriginals(asset: asset)
+                dir = files.first?.deletingLastPathComponent()
+                var uploaded: [PCloudFile] = []
+                for url in files {
+                    if let file = try await client.upload(fileURL: url, toFolder: AppModel.folder), file.size > 0 {
+                        // Remember it, so the item shows as backed up without a new "Re-check".
+                        cloudBySize[file.size, default: []].append(file.fileid)
+                        uploaded.append(file)
+                    }
+                }
+                states[asset.localIdentifier] = .inCloud
+                done += 1
+                appLog("Uploaded \(files.map(\.lastPathComponent).joined(separator: " + "))")
+
+                // The full Live Photo is now in pCloud, so the old still on its own is a duplicate.
+                if wasStillOnly, uploaded.count == 2 {
+                    removedStills += await removeOldStill(newStill: uploaded[0],
+                                                          candidates: oldStillCandidates,
+                                                          client: client)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    failed += 1
+                    appLog("Upload failed for \(Self.originalName(asset)): \(error.localizedDescription)")
+                }
+            }
+            if let dir { try? FileManager.default.removeItem(at: dir) }
+        }
+
+        let stopped = Task.isCancelled && done + failed < targets.count
+        status = (stopped ? "Stopped. " : "") + "Uploaded \(done) of \(targets.count)."
+            + (failed > 0 ? " \(failed) failed (see Log); start again to retry them." : "")
+            + (removedStills > 0 ? " \(removedStills) old still-only cop(ies) moved to pCloud's Trash." : "")
+        appLog(status)
+    }
+
+    /// Moves to pCloud's Trash every earlier copy of the still that is byte-for-byte identical
+    /// (same SHA-1, computed by pCloud) to the still just uploaded. Anything else is left alone.
+    private func removeOldStill(newStill: PCloudFile, candidates: [Int], client: PCloudClient) async -> Int {
+        let old = candidates.filter { $0 != newStill.fileid }
+        guard !old.isEmpty else { return 0 }
+        var removed = 0
+        do {
+            let newSHA = try await client.sha1(fileid: newStill.fileid)
+            for fileid in old {
+                let oldSHA: String
+                if let cached = cloudSHA1[fileid] {
+                    oldSHA = cached
+                } else {
+                    oldSHA = try await client.sha1(fileid: fileid)
+                    cloudSHA1[fileid] = oldSHA
+                }
+                guard oldSHA == newSHA else { continue }
+                try await client.deleteFile(fileid: fileid)
+                cloudBySize[newStill.size]?.removeAll { $0 == fileid }
+                cloudSHA1[fileid] = nil
+                removed += 1
+                appLog("Moved old still-only copy of \(newStill.name) to pCloud Trash (file \(fileid))")
+            }
+        } catch {
+            appLog("Kept old still of \(newStill.name): \(error.localizedDescription)")
+        }
+        return removed
     }
 
     func toggle(_ asset: PHAsset) {

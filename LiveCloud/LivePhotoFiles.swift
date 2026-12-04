@@ -31,6 +31,24 @@ enum LivePhotoFiles {
         return Exported(photoURL: photoURL, videoURL: videoURL)
     }
 
+    /// The original file(s) of any item: still + video for a Live Photo, otherwise the one file.
+    /// All files are written into one new temporary folder.
+    static func exportOriginals(asset: PHAsset) async throws -> [URL] {
+        if asset.mediaSubtypes.contains(.photoLive) {
+            let files = try await export(asset: asset)
+            return [files.photoURL, files.videoURL]
+        }
+        let type: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
+        guard let resource = PHAssetResource.assetResources(for: asset).first(where: { $0.type == type }) else {
+            throw PCloudError(message: "No original file found")
+        }
+        let base = baseName(for: asset, photo: resource)
+        let fileExt = ext(of: resource.originalFilename, fallback: type == .video ? "MOV" : "HEIC")
+        let url = try makeTempDirectory().appendingPathComponent("\(base).\(fileExt)")
+        try await write(resource, to: url)
+        return [url]
+    }
+
     /// Imports a still + video as one Live Photo. Photos pairs them only if
     /// the content identifiers inside both files still match.
     static func saveLivePhoto(photo: URL, video: URL) async throws {

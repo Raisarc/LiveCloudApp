@@ -93,6 +93,11 @@ struct PCloudClient {
         return sha1.lowercased()
     }
 
+    /// Moves a file to pCloud's Trash (it can be restored from there).
+    func deleteFile(fileid: Int) async throws {
+        _ = try await get("deletefile", ["fileid": String(fileid)])
+    }
+
     // MARK: Thumbnails
 
     /// Thumbnail links for up to ~100 files in one call. Files without a thumbnail are left out.
@@ -118,7 +123,10 @@ struct PCloudClient {
     // MARK: Upload
 
     /// Uploads a file unchanged (byte for byte), which keeps the Live Photo pairing metadata intact.
-    func upload(fileURL: URL, toFolder folder: String) async throws {
+    /// A file with the same name in the folder is replaced, so uploading again is safe.
+    /// Returns the uploaded file as pCloud lists it.
+    @discardableResult
+    func upload(fileURL: URL, toFolder folder: String) async throws -> PCloudFile? {
         var params = ["access_token": token]
         params["path"] = folder
         params["nopartial"] = "1"
@@ -144,7 +152,8 @@ struct PCloudClient {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
         let (data, _) = try await URLSession.shared.upload(for: request, from: body)
-        _ = try Self.parse(data)
+        let json = try Self.parse(data)
+        return (json["metadata"] as? [[String: Any]])?.first.flatMap(PCloudFile.init)
     }
 
     // MARK: Download

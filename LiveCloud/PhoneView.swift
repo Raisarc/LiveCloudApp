@@ -43,14 +43,27 @@ struct PhoneView: View {
             .refreshable { library.reload() }
             .safeAreaInset(edge: .bottom) {
                 if selecting && !library.selected.isEmpty {
-                    Button(role: .destructive) {
-                        confirmDelete = true
-                    } label: {
-                        Text("Delete \(library.selected.count) from iPhone").frame(maxWidth: .infinity)
+                    HStack {
+                        Button {
+                            guard let client = model.client else { return }
+                            let chosen = library.assets.filter { library.selected.contains($0.localIdentifier) }
+                            library.startUpload(chosen, client: client)
+                            library.selected = []
+                            selecting = false
+                        } label: {
+                            Text("Upload \(library.selected.count)").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button(role: .destructive) {
+                            confirmDelete = true
+                        } label: {
+                            Text("Delete \(library.selected.count) from iPhone").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(library.busy)
+                    .disabled(library.busy || library.uploading)
                     .padding()
                     .background(.bar)
                 }
@@ -92,8 +105,34 @@ struct PhoneView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Toggle("Only show what's already in pCloud", isOn: $library.onlyInCloud)
-                .font(.subheadline)
+            Picker("In pCloud", selection: $library.cloudFilter) {
+                ForEach(CloudFilter.allCases) { f in
+                    Text("\(f.rawValue) (\(library.count(f)))").tag(f)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(!library.compared)
+
+            if library.uploading {
+                Button(role: .destructive) {
+                    library.stopUpload()
+                } label: {
+                    Label("Stop uploading", systemImage: "stop.circle").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            } else if library.compared && !selecting && !library.notBackedUp.isEmpty {
+                Button {
+                    guard let client = model.client else { return }
+                    library.startUpload(library.notBackedUp, client: client)
+                } label: {
+                    Label("Upload all \(library.notBackedUp.count) not in pCloud",
+                          systemImage: "icloud.and.arrow.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(library.busy)
+            }
+
             HStack {
                 Button {
                     guard let client = model.client else { return }
@@ -102,15 +141,22 @@ struct PhoneView: View {
                     Label("Re-check pCloud", systemImage: "arrow.clockwise.icloud")
                 }
                 .buttonStyle(.bordered)
-                .disabled(library.busy)
+                .disabled(library.busy || library.uploading)
 
                 if selecting {
-                    Button("Select all in pCloud (\(library.inCloudCount))") {
-                        library.selectAllInCloud()
+                    Menu("Select…") {
+                        Button("All in pCloud (\(library.inCloudCount))") { library.selectAllInCloud() }
+                        Button("All not in pCloud (\(library.notBackedUp.count))") { library.selectAllNotBackedUp() }
+                        Button("None") { library.selected = [] }
                     }
                     .buttonStyle(.bordered)
-                    .disabled(library.busy || library.inCloudCount == 0)
+                    .disabled(library.busy || !library.compared)
                 }
+            }
+            if library.uploading {
+                Text("Keep LiveCloud open; the screen stays on until it's done.")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
             }
             if !library.status.isEmpty {
                 Text(library.status)
