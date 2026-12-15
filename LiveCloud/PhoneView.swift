@@ -120,17 +120,17 @@ struct PhoneView: View {
                     Label("Stop uploading", systemImage: "stop.circle").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-            } else if library.compared && !selecting && !library.notBackedUp.isEmpty {
+            } else if !selecting {
                 Button {
                     guard let client = model.client else { return }
                     library.startUpload(library.notBackedUp, client: client)
                 } label: {
-                    Label("Upload all \(library.notBackedUp.count) not in pCloud",
+                    Label("Upload all \(library.compared ? library.notBackedUp.count : 0) not in pCloud",
                           systemImage: "icloud.and.arrow.up")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(library.busy)
+                .disabled(library.busy || !library.compared || library.notBackedUp.isEmpty)
             }
 
             HStack {
